@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = ["core", "app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "GPL-3.0-only"
+repository = "https://github.com/Pugbread/64Voice"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+
+# Keep test runs that touch audio, SHA-256 or the decoder quick.
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3
