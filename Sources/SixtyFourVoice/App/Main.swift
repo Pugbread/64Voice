@@ -6,15 +6,13 @@ import SwiftUI
 enum Main {
     static func main() {
         let args = CommandLine.arguments
+        if DevTools.startCommand(args) {
+            NSApplication.shared.run()
+        }
 
-        // Dev: `64Voice --transcribe file.wav` prints a transcript and exits.
-        if let index = args.firstIndex(of: "--transcribe"), index + 1 < args.count {
-            let path = args[index + 1]
-            Task { @MainActor in
-                await DevTools.transcribeFile(path)
-                exit(0)
-            }
-            dispatchMain()
+        // Dev: `64Voice --perf-bench <mode>` prints timings and exits.
+        if let index = args.firstIndex(of: "--perf-bench") {
+            PerfBench.run(Array(args[(index + 1)...]))
         }
 
         SixtyFourVoiceApp.main()
@@ -23,15 +21,24 @@ enum Main {
 
 struct SixtyFourVoiceApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @ObservedObject private var state = AppState.shared
 
+    // Must not observe AppState: re-running this body rebuilds `MenuBarContentView`, whose launch-at-login
+    // lookup blocks the main thread for ~40 ms, right when a recording starts or a transcript is pasted.
     var body: some Scene {
         MenuBarExtra {
             MenuBarContentView()
         } label: {
-            Image(systemName: state.status == .idle ? "waveform" : "waveform.circle.fill")
+            MenuBarIcon()
         }
         .menuBarExtraStyle(.menu)
+    }
+}
+
+private struct MenuBarIcon: View {
+    @ObservedObject private var state = AppState.shared
+
+    var body: some View {
+        Image(systemName: state.status == .idle ? "waveform" : "waveform.circle.fill")
     }
 }
 
@@ -47,11 +54,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 DevTools.runOverlayDemo()
                 return
             }
+            if PerfBench.wantsSessions {
+                PerfBench.runSessions()
+                return
+            }
 
             AppState.shared.start()
 
             let permissions = PermissionsManager.shared
-            permissions.refresh()
             if !permissions.accessibility || permissions.microphone != .granted {
                 SettingsWindowController.shared.show()
             }

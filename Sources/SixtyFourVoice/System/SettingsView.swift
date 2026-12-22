@@ -5,21 +5,14 @@ import SwiftUI
 struct SettingsView: View {
     @ObservedObject private var settings = AppSettings.shared
     @ObservedObject private var permissions = PermissionsManager.shared
-    @State private var page: SettingsPage
+    @ObservedObject var navigation: SettingsNavigation
 
-    /// Opens on Permissions while something required is missing, otherwise on General.
-    init() {
-        _page = State(initialValue: PermissionsManager.shared.requiredGranted ? .general : .permissions)
-    }
-
-    init(page: SettingsPage) {
-        _page = State(initialValue: page)
-    }
+    private var page: SettingsPage { navigation.page }
 
     var body: some View {
         HStack(spacing: 0) {
             SettingsSidebar(
-                selection: $page,
+                selection: $navigation.page,
                 needsAttention: !permissions.requiredGranted,
                 hotkey: settings.hotkey,
                 mode: settings.hotkeyMode
@@ -56,16 +49,30 @@ struct SettingsView: View {
         case .general: GeneralPage()
         case .microphone: MicrophonePage()
         case .model: ModelPage()
+        case .dictionary: DictionaryPage(navigation: navigation)
         case .notch: NotchPage()
         case .permissions: PermissionsPage()
         }
     }
 }
 
+/// Which page Settings shows. Lives outside the view so menu items can open a page.
+@MainActor
+final class SettingsNavigation: ObservableObject {
+    @Published var page: SettingsPage
+    /// Set to put the cursor in the dictionary's "add" field; the page clears it.
+    @Published var isAddingWord = false
+
+    /// Opens on Permissions while something required is missing, otherwise on General.
+    init() {
+        page = PermissionsManager.shared.requiredGranted ? .general : .permissions
+    }
+}
+
 // MARK: - Pages
 
 enum SettingsPage: String, CaseIterable, Identifiable {
-    case general, microphone, model, notch, permissions
+    case general, microphone, model, dictionary, notch, permissions
 
     var id: String { rawValue }
 
@@ -74,6 +81,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .general: "General"
         case .microphone: "Microphone"
         case .model: "Speech Model"
+        case .dictionary: "Dictionary"
         case .notch: "Notch"
         case .permissions: "Permissions"
         }
@@ -84,6 +92,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .general: "gearshape.fill"
         case .microphone: "mic.fill"
         case .model: "waveform"
+        case .dictionary: "character.book.closed.fill"
         case .notch: "capsule.fill"
         case .permissions: "hand.raised.fill"
         }
@@ -94,6 +103,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .general: .gray
         case .microphone: .red
         case .model: .purple
+        case .dictionary: .brown
         case .notch: .indigo
         case .permissions: .blue
         }
@@ -541,7 +551,7 @@ enum GlobeKeySetting {
     }
 }
 
-private struct CalloutRow: View {
+struct CalloutRow: View {
     let symbol: String
     let tint: Color
     let text: String
@@ -667,7 +677,7 @@ private struct IconTile: View {
     }
 }
 
-private struct FormFootnote: View {
+struct FormFootnote: View {
     let text: String
 
     init(_ text: String) {

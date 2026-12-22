@@ -26,6 +26,7 @@ struct MenuBarContentView: View {
 
         Button("Copy Last Transcript") { state.copyLastTranscript() }
             .disabled(state.lastTranscript.isEmpty)
+        Button("Add Word to Dictionary…") { SettingsWindowController.shared.showAddWord() }
 
         Divider()
 

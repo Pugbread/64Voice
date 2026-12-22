@@ -1,7 +1,8 @@
 import AppKit
 
-/// Borderless, transparent, click-through panel that never takes focus. It is only as big as the largest notch
-/// plus a margin for shadow and overshoot; `OverlayController` moves it every display frame.
+/// Borderless, transparent, click-through panel that never takes focus. While the notch follows the cursor the panel
+/// covers its whole display and stands still, and `OverlayController` moves the notch as a layer inside it. Moving the
+/// window instead costs about six times the CPU: every move takes a fence and an XPC round trip to the window manager.
 final class OverlayPanel: NSPanel {
     init(size: CGSize) {
         super.init(contentRect: NSRect(origin: .zero, size: size),
@@ -32,6 +33,23 @@ final class OverlayPanel: NSPanel {
 
     /// Never let AppKit nudge us below the menu bar or back onto a screen: we position ourselves.
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+}
+
+/// The panel's content: an empty surface the notch moves around on.
+final class OverlayCanvasView: NSView {
+    init(notch: NSView) {
+        super.init(frame: notch.frame)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+        addSubview(notch)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() {}
 }
 
 extension NSScreen {

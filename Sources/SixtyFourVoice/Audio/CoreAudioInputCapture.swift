@@ -10,7 +10,7 @@ import Synchronization
 /// in testing that briefly stopped AirPods playback while recording from the MacBook mic.
 ///
 /// The IOProc runs on the HAL's realtime thread and only downmixes into a preallocated
-/// lock-free ring. A 10 ms timer on a private queue drains the ring into the `CaptureSink`
+/// lock-free ring. A 20 ms timer on a private queue drains the ring into the `CaptureSink`
 /// (resampling to 16 kHz, sample store, level meter).
 final class CoreAudioInputCapture: @unchecked Sendable {
     enum Event: Sendable {
@@ -99,7 +99,8 @@ final class CoreAudioInputCapture: @unchecked Sendable {
             throw CaptureError(message: Self.startFailureMessage(status))
         }
         let timer = DispatchSource.makeTimerSource(queue: drainQueue)
-        timer.schedule(deadline: .now() + .milliseconds(10), repeating: .milliseconds(10), leeway: .milliseconds(3))
+        // One or two of LevelMeter's 16 ms windows per drain, which it plays back exactly as smoothly as more frequent ones.
+        timer.schedule(deadline: .now() + .milliseconds(20), repeating: .milliseconds(20), leeway: .milliseconds(5))
         timer.setEventHandler { [weak self] in self?.drain() }
         timer.resume()
         drainTimer = timer

@@ -8,10 +8,18 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     static let shared = SettingsWindowController()
 
     private var window: NSWindow?
+    private lazy var navigation = SettingsNavigation()
+
+    /// Opens the Dictionary page, ready to type a new word.
+    func showAddWord() {
+        navigation.page = .dictionary
+        navigation.isAddingWord = true
+        show()
+    }
 
     func show() {
         if window == nil {
-            let hosting = NSHostingController(rootView: SettingsView())
+            let hosting = NSHostingController(rootView: SettingsView(navigation: navigation))
             let window = NSWindow(contentViewController: hosting)
             window.title = "64Voice"
             window.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]

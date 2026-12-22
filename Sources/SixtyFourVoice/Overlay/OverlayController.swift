@@ -5,9 +5,9 @@ import SwiftUI
 
 /// The recording notch that is born at the mouse cursor and flies into the emptiest nearby space.
 ///
-/// Architecture: a small transparent panel (max notch size + shadow margin) moved every display frame by our own
-/// closed-form springs, driven by the panel view's `CADisplayLink` (so it runs at the refresh rate of whichever
-/// display the notch is on: 120 Hz on ProMotion). Everything that changes per frame (window position, presence
+/// Architecture: a transparent panel (`OverlayPanel`) on which the notch's layer is moved every display frame by our own
+/// closed-form springs, driven by the notch view's `CADisplayLink` (so it runs at the refresh rate of whichever
+/// display the notch is on: 120 Hz on ProMotion). Everything that changes per frame (position, presence
 /// scale/opacity/blur, shake, waveform bars) is applied as Core Animation layer properties from that one tick, so
 /// SwiftUI only re-renders on discrete changes (phase morphs, transcript words). Placement analysis runs off the main
 /// thread (`ScreenAnalyzer`). Hidden = panel ordered out + display link invalidated: zero work.
@@ -31,7 +31,7 @@ final class OverlayController {
     /// Called when the notch is forced off its spot (text / busy content under it). The string says why.
     var onForcedMove: ((String) -> Void)?
     /// The notch's current reserved slot (where it is and will grow into), AppKit coordinates.
-    var debugSlotRect: NSRect { currentSlot(anchor: AppSettings.shared.followCursor ? Self.cursorProvider() : frozenAnchor) }
+    var debugSlotRect: NSRect { currentSlot(anchor: followsCursor ? Self.cursorProvider() : frozenAnchor) }
 
     /// One-line state dump for debugging.
     var debugState: String {
@@ -74,7 +74,8 @@ final class OverlayController {
     private var frozenAnchor = NSPoint.zero
     private var exitTarget: NSPoint?
     private var lastTick: CFTimeInterval = 0
-    private var lastOrigin = NSPoint(x: CGFloat.nan, y: CGFloat.nan)
+    /// Bottom-left corner of the notch view, in AppKit global points.
+    private var notchOrigin = NSPoint.zero
     private var lastCursor = NSPoint.zero
     private var cursorSpeed: Double = 0
     /// Smoothed cursor velocity (pt/s, AppKit), for looking ahead of the follow motion.
@@ -95,13 +96,20 @@ final class OverlayController {
     private var launchDeadline: CFTimeInterval = 0
     private var entranceEnds: CFTimeInterval = 0
 
-    // Display.
+    // Display. NSScreen looks its geometry up on every access, so what the tick needs is kept here.
     private var screen: NSScreen?
     private var displayID: CGDirectDisplayID = 0
+    private var screenFrame = NSRect.zero
+    private var visibleFrame = NSRect.zero
+
+    // Settings the tick reads (a @Published getter is too slow for 120 Hz).
+    private var followsCursor = AppSettings.shared.followCursor
+    private var smartPlacement = AppSettings.shared.smartPlacement
+    /// As of the last hotkey press; `ScreenAnalyzer` checks for itself before it captures.
+    private var canCapture = PermissionsManager.shared.screenRecording
     private var hopping = false
 
     // Smart placement.
-    private var canCapture = false
     private var analysisSession = 0
     private var analysisInFlight = false
     private var forceAnalysis = false
@@ -145,9 +153,13 @@ final class OverlayController {
         let host = NSHostingView(rootView: NotchView(model: model))
         host.sizingOptions = []
         presenceView = NotchPresenceView(content: host, size: NotchStyle.panelSize)
-        panel.contentView = presenceView
+        panel.contentView = OverlayCanvasView(notch: presenceView)
         linkTarget.owner = self
         applyPresence(now: CACurrentMediaTime())
+
+        AppSettings.shared.$followCursor.sink { [weak self] in self?.followsCursor = $0 }.store(in: &cancellables)
+        AppSettings.shared.$smartPlacement.sink { [weak self] in self?.smartPlacement = $0 }.store(in: &cancellables)
+        PermissionsManager.shared.$screenRecording.sink { [weak self] in self?.canCapture = $0 }.store(in: &cancellables)
 
         AppSettings.shared.$showLiveTranscript
             .dropFirst()
@@ -159,10 +171,7 @@ final class OverlayController {
             .sink { [weak self] _ in
                 Task { await ScreenAnalyzer.shared.invalidateContent() }
                 guard let self, self.presence != .hidden else { return }
-                if let s = NSScreen.overlayScreen(containing: Self.cursorProvider()) {
-                    self.screen = s
-                    self.displayID = s.overlayDisplayID
-                }
+                if let s = NSScreen.overlayScreen(containing: Self.cursorProvider()) { self.moveToScreen(s) }
             }
             .store(in: &cancellables)
 
@@ -183,7 +192,11 @@ final class OverlayController {
             cancelExit()
             setPhase(phase)
         case .entering, .visible:
-            setPhase(phase)
+            if case .error = phase, presence == .entering, !launched, !hopping {
+                present(phase: phase) // the mic didn't start; nothing is on screen yet, so start over
+            } else {
+                setPhase(phase)
+            }
         }
     }
 
@@ -231,7 +244,6 @@ final class OverlayController {
         reduceMotion = Self.reduceMotionOverride ?? NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         model.reduceMotion = reduceMotion
         model.wave.reduceMotion = reduceMotion
-        canCapture = CGPreflightScreenCaptureAccess()
 
         rawTranscript = ""
         differ.reset()
@@ -253,8 +265,7 @@ final class OverlayController {
     /// Puts the (invisible) blob at the cursor and decides where it will fly.
     private func beginEntrance(at cursor: NSPoint, on screen: NSScreen) {
         let now = CACurrentMediaTime()
-        self.screen = screen
-        displayID = screen.overlayDisplayID
+        moveToScreen(screen)
         frozenAnchor = cursor
         motion.teleport(to: cursor)
         shift = OverlaySpring1D(0)
@@ -272,8 +283,8 @@ final class OverlayController {
         scaleTarget = scale.value
         opacity.set(0)
         blur.set(reduceMotion ? 0 : 8)
+        moveNotch(center: cursor)
         applyPresence(now: now)
-        moveWindow(center: cursor, force: true)
 
         applyFallbackPlacement(cursor: cursor, screen: screen)
         analysisSession += 1
@@ -297,7 +308,7 @@ final class OverlayController {
         launched = true
         entranceEnds = now + 0.7
         if reduceMotion {
-            motion.teleport(to: restingCenter(cursor: Self.cursorProvider(), follow: AppSettings.shared.followCursor))
+            motion.teleport(to: restingCenter(cursor: Self.cursorProvider(), follow: followsCursor))
             motionParams = .reduced
             opacity.animate(to: 1, duration: 0.2, curve: .easeOut, now: now)
         } else {
@@ -391,6 +402,7 @@ final class OverlayController {
         blur.set(8)
         shakeStart = 0
         applyPresence(now: CACurrentMediaTime())
+        Task { await ScreenAnalyzer.shared.endSession() }
     }
 
     /// The cursor crossed to another display: fade out here, then be reborn at the cursor there.
@@ -412,7 +424,7 @@ final class OverlayController {
     /// first real show; otherwise the very first entrance hitches.
     private func prewarmRendering() {
         panel.setFrameOrigin(NSPoint(x: -30000, y: -30000))
-        presenceView.apply(scale: 1, opacity: 0.01, blur: 0, offsetX: 0)
+        presenceView.apply(origin: .zero, scale: 1, opacity: 0.01, blur: 0, offsetX: 0)
         panel.orderFrontRegardless()
         // Render each phase once (text, badges, symbols), then restore the hidden state.
         let warmWords = differ.update("Warming up")
@@ -509,7 +521,7 @@ final class OverlayController {
         guard presence != .hidden else { return }
 
         let cursor = Self.cursorProvider()
-        let follow = AppSettings.shared.followCursor
+        let follow = followsCursor
         let step = hypot(cursor.x - lastCursor.x, cursor.y - lastCursor.y)
         cursorSpeed = cursorSpeed * 0.75 + Double(step) / dt * 0.25
         cursorVelocity = CGVector(dx: cursorVelocity.dx * 0.7 + (cursor.x - lastCursor.x) / dt * 0.3,
@@ -535,6 +547,7 @@ final class OverlayController {
         if presence == .entering, !launched, !hopping, now >= launchDeadline { launch(now: now) }
         if presence == .entering, launched, now >= entranceEnds { presence = .visible }
         if follow, !hopping, launched, presence == .entering || presence == .visible,
+           !NSMouseInRect(cursor, screenFrame, false),
            let s = NSScreen.overlayScreen(containing: cursor), s.overlayDisplayID != displayID {
             beginHop(now: now)
         }
@@ -566,13 +579,16 @@ final class OverlayController {
         motion.step(toward: target, dt: dt, params: params)
         shift.step(toward: shiftTarget, dt: dt, params: shiftParams)
         let center = NSPoint(x: motion.position.x + shift.value, y: motion.position.y)
-        moveWindow(center: center)
+        moveNotch(center: center)
 
-        // Presence and waveform.
+        // Position, presence and waveform, in one commit to the render server.
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         scale.step(toward: scaleTarget, dt: dt, params: scaleParams)
         applyPresence(now: now)
         let waveVisible = model.phase == .listening || model.phase == .transcribing
         if waveVisible { model.wave.render(time: now) }
+        CATransaction.commit()
 
         maybeRequestAnalysis(now: now, cursor: cursor, follow: follow)
         predictFollowTarget(now: now, cursor: cursor, follow: follow)
@@ -591,7 +607,9 @@ final class OverlayController {
                 dx = CGFloat(7 * exp(-t / 0.13) * sin(2 * .pi * 11 * t))
             }
         }
-        presenceView.apply(scale: CGFloat(scale.value), opacity: Float(opacity.value(at: now)),
+        let canvas = panel.frame.origin
+        presenceView.apply(origin: NSPoint(x: notchOrigin.x - canvas.x, y: notchOrigin.y - canvas.y),
+                           scale: CGFloat(scale.value), opacity: Float(opacity.value(at: now)),
                            blur: CGFloat(blur.value(at: now)), offsetX: dx)
     }
 
@@ -623,9 +641,9 @@ final class OverlayController {
     }
 
     private func clamp(_ center: NSPoint, size: CGSize) -> NSPoint {
-        guard let frame = screen?.visibleFrame else { return center }
+        guard screen != nil else { return center }
         let inset = PlacementTuning.standard.edgeInset
-        let allowed = frame.insetBy(dx: inset, dy: inset)
+        let allowed = visibleFrame.insetBy(dx: inset, dy: inset)
         let hw = size.width / 2
         let hh = size.height / 2
         let x = allowed.width >= size.width ? min(max(center.x, allowed.minX + hw), allowed.maxX - hw) : allowed.midX
@@ -655,17 +673,33 @@ final class OverlayController {
         shiftTarget = 0
     }
 
-    private func moveWindow(center: NSPoint, force: Bool = false) {
+    /// Takes effect with the next `applyPresence`. Whole points only (rounded the way AppKit places windows), so the
+    /// notch's text always lands on the pixel grid.
+    private func moveNotch(center: NSPoint) {
         let size = NotchStyle.panelSize
-        let origin = NSPoint(x: center.x - size.width / 2, y: center.y - size.height / 2)
-        if !force, abs(origin.x - lastOrigin.x) < 0.01, abs(origin.y - lastOrigin.y) < 0.01 { return }
-        lastOrigin = origin
-        panel.setFrameOrigin(origin)
+        notchOrigin = NSPoint(x: (center.x - size.width / 2 + 0.125).rounded(.down),
+                              y: (center.y - size.height / 2 + 0.125).rounded(.down))
+        placePanel()
+    }
+
+    /// The panel covers the display to follow the cursor. A notch that stays put gets a panel its own size instead,
+    /// because macOS sends every mouse move to all windows under the pointer, click-through or not.
+    private func placePanel() {
+        let frame = followsCursor ? screenFrame : NSRect(origin: notchOrigin, size: NotchStyle.panelSize)
+        if panel.frame != frame { panel.setFrame(frame, display: false) }
+    }
+
+    /// Only while the notch is invisible, or when the displays were rearranged.
+    private func moveToScreen(_ screen: NSScreen) {
+        self.screen = screen
+        displayID = screen.overlayDisplayID
+        screenFrame = screen.frame
+        visibleFrame = screen.visibleFrame
     }
 
     // MARK: - Placement
 
-    private var smartPlacementEnabled: Bool { canCapture && AppSettings.shared.smartPlacement }
+    private var smartPlacementEnabled: Bool { canCapture && smartPlacement }
 
     /// The space placement plans for. While listening with live transcript on, the pill will grow to full width
     /// within a few seconds, so reserve that room up front: the compact pill sits at the cursor end of the reserved
@@ -738,16 +772,17 @@ final class OverlayController {
         lastAnalysisCursor = cursor
         let reserved = reservedSize
         lastAnalysisWidth = reserved.width
+        visibleFrame = screen.visibleFrame
 
         let request = PlacementRequest(cursor: OverlayScreenSpace.topLeft(cursor),
                                        notchSize: reserved,
-                                       displayFrame: OverlayScreenSpace.topLeft(screen.frame),
-                                       visibleFrame: OverlayScreenSpace.topLeft(screen.visibleFrame),
+                                       displayFrame: OverlayScreenSpace.topLeft(screenFrame),
+                                       visibleFrame: OverlayScreenSpace.topLeft(visibleFrame),
                                        current: forced ? nil : current.map(OverlayScreenSpace.topLeft),
                                        ownRect: launched ? OverlayScreenSpace.topLeft(visualPillRect) : nil)
         let session = analysisSession
         let id = displayID
-        let anchor = AppSettings.shared.followCursor ? cursor : frozenAnchor
+        let anchor = followsCursor ? cursor : frozenAnchor
         Task { [weak self] in
             let outcome = await ScreenAnalyzer.shared.analyze(request, displayID: id)
             self?.applyAnalysis(outcome, session: session, displayID: id, anchor: anchor, cursor: cursor)
@@ -846,7 +881,7 @@ final class OverlayController {
         let now = CACurrentMediaTime()
         let cursorNow = Self.cursorProvider()
         // The notch has moved on with the cursor since the capture: the next check will judge the new spot.
-        if AppSettings.shared.followCursor, hypot(cursorNow.x - cursor.x, cursorNow.y - cursor.y) > 30 { return }
+        if followsCursor, hypot(cursorNow.x - cursor.x, cursorNow.y - cursor.y) > 30 { return }
         guard forcedMoveAllowed(now: now, cursor: cursorNow) else { return }
         // Mandatory: bypasses the capture spacing and hysteresis (the current spot is invalid, not merely worse).
         requestAnalysis(cursor: cursorNow, current: nil, forced: true)

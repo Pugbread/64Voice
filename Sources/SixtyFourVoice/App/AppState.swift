@@ -41,6 +41,8 @@ final class AppState: ObservableObject {
     private let holdThreshold: TimeInterval = 0.3
     /// How long the hotkey must be held alone before the mic opens (see hotkeyDown).
     private let chordGrace: Duration = .milliseconds(140)
+    /// When, within `chordGrace`, to ready the recorder. Late enough that most ⌥-shortcuts never get here.
+    private let prepareDelay: Duration = .milliseconds(60)
     private let sampleRate = 16_000.0
 
     private init() {}
@@ -75,15 +77,19 @@ final class AppState: ObservableObject {
     // Right Option doubles as AltGr on many layouts (Norwegian ⌥2 = @). The mic only opens
     // once the key has been held alone for `chordGrace`, so typing @ { [ $ never touches it.
 
-    private func hotkeyDown() {
+    func hotkeyDown() {
         switch status {
         case .idle:
             guard pendingStart == nil else { return }
             beginLatencyCritical()
             pressStartedAt = Date()
-            let grace = chordGrace
+            let pressed = ContinuousClock.now
+            let (prepareAt, startAt) = (pressed + prepareDelay, pressed + chordGrace)
             pendingStart = Task { [weak self] in
-                try? await Task.sleep(for: grace)
+                try? await Task.sleep(until: prepareAt)
+                guard !Task.isCancelled else { return }
+                self?.prepareRecording()
+                try? await Task.sleep(until: startAt)
                 guard let self, !Task.isCancelled, self.pendingStart != nil else { return }
                 self.pendingStart = nil
                 self.beginRecording()
@@ -126,7 +132,7 @@ final class AppState: ObservableObject {
     }
 
     /// The hotkey was part of a shortcut (e.g. ⌥A for a special character), not a dictation press.
-    private func hotkeyChord() {
+    func hotkeyChord() {
         if let pending = pendingStart {
             pending.cancel()
             pendingStart = nil
@@ -139,6 +145,12 @@ final class AppState: ObservableObject {
     }
 
     // MARK: Session
+
+    /// The slow parts of `beginRecording` that don't open the mic, done in the background meanwhile.
+    private func prepareRecording() {
+        PermissionsManager.shared.refreshInBackground()
+        recorder.prepare(preferredUID: settings.preferredMicUID)
+    }
 
     private func beginRecording() {
         switch PermissionsManager.shared.microphone {
@@ -157,6 +169,12 @@ final class AppState: ObservableObject {
             return
         }
 
+        if !recorder.isPrepared { prepareRecording() }  // a quick tap
+
+        // Shown first so placement is worked out while the mic starts. `start` blocks, so no frame of the
+        // notch can appear before the mic is live.
+        overlay.setTranscript("")
+        overlay.show(phase: .listening)
         do {
             try recorder.start(preferredUID: settings.preferredMicUID)
         } catch {
@@ -171,25 +189,25 @@ final class AppState: ObservableObject {
         status = .recording
         hotkeys.interceptEscape = true
         Sounds.playStart()
-        overlay.setTranscript("")
-        overlay.show(phase: .listening)
         startLivePreview(session: id)
     }
 
     private func startLivePreview(session id: UUID) {
         previewTask = Task { [weak self] in
+            var pacer = PreviewPacer()
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(700))
+                try? await Task.sleep(for: pacer.delay)
                 guard let self, !Task.isCancelled, self.session == id, self.status == .recording else { return }
+                let duration = self.recorder.capturedDuration
                 guard self.settings.showLiveTranscript,
-                      self.engine.state == .ready,
-                      self.recorder.capturedDuration > 0.6
+                      self.engine.loadedModel != nil,
+                      pacer.shouldRun(at: duration, newest: self.recorder.recentSamples)
                 else { continue }
 
-                let samples = self.recorder.recentSamples(seconds: 12)
-                guard let text = try? await self.engine.transcribe(samples),
-                      self.session == id, self.status == .recording
-                else { continue }
+                let start = ContinuousClock.now
+                let text = try? await self.engine.preview(self.recorder.recentSamples(seconds: 12))
+                pacer.didRun(covering: duration, taking: ContinuousClock.now - start)
+                guard let text, self.session == id, self.status == .recording else { continue }
                 self.overlay.setTranscript(text)
             }
         }
@@ -209,17 +227,15 @@ final class AppState: ObservableObject {
             return
         }
 
+        CaretContext.prefetch()
         status = .transcribing
         overlay.show(phase: .transcribing)
-        if engine.state != .ready {
+        if engine.loadedModel == nil {
             overlay.setTranscript("Loading speech model…")
         }
 
         Task { [weak self] in
             guard let self else { return }
-            await self.engine.prepare()
-            guard self.session == id else { return }
-
             do {
                 let raw = try await self.engine.transcribe(samples)
                 guard self.session == id else { return }
@@ -283,7 +299,9 @@ final class AppState: ObservableObject {
         )
     }
 
+    /// The press or session is over.
     private func endLatencyCritical() {
+        recorder.discardPrepared()
         guard let activity = latencyActivity else { return }
         ProcessInfo.processInfo.endActivity(activity)
         latencyActivity = nil
