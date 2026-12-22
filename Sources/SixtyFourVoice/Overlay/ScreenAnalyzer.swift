@@ -163,6 +163,56 @@ struct UnderNotchCheck: Sendable {
     var analysisMs: Double
 }
 
+/// Judges what is beneath the notch in a capture. The watchdog asks about three times a second and the screen has
+/// usually not changed, so an identical capture gets the previous answer instead of another Vision pass.
+struct UnderNotchInspector {
+    private struct Last {
+        var rect: CGRect
+        var region: CGRect
+        var ownRect: CGRect?
+        var pixels: CFData
+        var check: UnderNotchCheck
+    }
+    private var last: Last?
+    /// The map behind the latest fresh check, for the debug dump.
+    private(set) var map: PlacementBusyMap?
+
+    /// `ownRect`: where our notch may appear in the image, if the capture couldn't exclude it.
+    mutating func check(image: CGImage, rect: CGRect, region: CGRect, displayFrame: CGRect, ownRect: CGRect?) -> UnderNotchCheck {
+        let start = CACurrentMediaTime()
+        let pixels = image.dataProvider?.data
+        if let pixels, let last, last.rect == rect, last.region == region, last.ownRect == ownRect, CFEqual(last.pixels, pixels) {
+            var check = last.check
+            check.analysisMs = (CACurrentMediaTime() - start) * 1000
+            return check
+        }
+
+        let detected = PlacementTextDetector.detect(in: image, region: region)
+        var boxes = detected ?? []
+        var map = PlacementEngine.makeBusyMap(image: image, region: region)
+        if let own = ownRect?.insetBy(dx: -6, dy: -6) {
+            boxes.removeAll { box in
+                let i = box.intersection(own)
+                return !i.isNull && i.width * i.height > 0.4 * box.width * box.height
+            }
+            map.neutralize(own)
+        }
+        map.markText(boxes, dilation: PlacementTuning.standard.textDilation)
+        map.buildIntegrals(peakThreshold: PlacementTuning.standard.peakThreshold)
+        // Parts of the rect off the display can't hide anything; judge what is on screen.
+        let onScreen = rect.intersection(displayFrame)
+        let coverage = PlacementEngine.coverage(of: onScreen.isNull ? rect : onScreen, map: map, textBoxes: boxes)
+        let check = UnderNotchCheck(rect: rect, region: region, coverage: coverage, textBoxes: boxes,
+                                    textDetected: detected != nil, captureMs: 0,
+                                    analysisMs: (CACurrentMediaTime() - start) * 1000)
+        self.map = map
+        last = pixels.map { Last(rect: rect, region: region, ownRect: ownRect, pixels: $0, check: check) }
+        return check
+    }
+
+    mutating func reset() { self = UnderNotchInspector() }
+}
+
 /// Captures screen regions (always excluding our own windows, so it sees what is *beneath* the notch) and runs
 /// the placement pipeline or the under-notch check on them.
 actor ScreenAnalyzer {
@@ -173,19 +223,32 @@ actor ScreenAnalyzer {
     static let pixelsPerPoint: CGFloat = 1.5
     /// Margin captured around the notch rect by the watchdog.
     static let watchMargin: CGFloat = 12
-    private let contentMaxAge: TimeInterval = 20
+    /// How long to keep capture targets that couldn't exclude our own windows.
+    private let incompleteTargetMaxAge: TimeInterval = 20
+    private let accessMaxAge: TimeInterval = 5
 
-    private var content: SCShareableContent?
-    private var contentDate = Date.distantPast
-    private var contentTask: Task<SCShareableContent?, Never>?
+    /// What to capture on a display. Building one lists every window and app on the system, so they are kept until
+    /// the displays change or a capture fails. The filter excludes our app, not particular windows, so it doesn't age.
+    private struct Target {
+        let filter: SCContentFilter
+        /// False if our app wasn't listed: then our windows may show up in the capture.
+        let excludesUs: Bool
+    }
+    private var targets: [CGDirectDisplayID: Target] = [:]
+    private var targetsDate = Date.distantPast
+    /// Bumped when the displays change, so a list requested before that isn't kept.
+    private var targetsEpoch = 0
+    private var targetsTask: Task<[CGDirectDisplayID: Target], Never>?
+    private var access = (granted: false, checked: Date.distantPast)
+    private var inspector = UnderNotchInspector()
     private var warmedUp = false
     private var debugCounter = 0
     private var watchCounter = 0
 
-    /// Fetch shareable content and load Vision ahead of the first `show`. No-op without permission.
+    /// Set up the capture targets and load Vision ahead of the first `show`. No-op without permission.
     func prewarm() async {
-        guard CGPreflightScreenCaptureAccess() else { return }
-        _ = await shareableContent()
+        guard hasAccess() else { return }
+        _ = await target(for: CGMainDisplayID())
         if !warmedUp {
             warmedUp = true
             PlacementTextDetector.warmUp()
@@ -193,45 +256,60 @@ actor ScreenAnalyzer {
     }
 
     func invalidateContent() {
-        content = nil
-        contentDate = .distantPast
+        targets = [:]
+        targetsEpoch += 1
+        access.checked = .distantPast
     }
 
-    private func shareableContent() async -> SCShareableContent? {
-        if let content, Date().timeIntervalSince(contentDate) < contentMaxAge { return content }
-        if let contentTask { return await contentTask.value }
-        let task = Task<SCShareableContent?, Never> {
-            try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+    /// The notch is gone: let go of the last watchdog capture.
+    func endSession() {
+        inspector.reset()
+    }
+
+    /// Never call into ScreenCaptureKit without permission: that would raise the system prompt.
+    /// Each lookup is a ~10 ms round trip to tccd (and as much CPU there), so the answer is reused for a few seconds.
+    private func hasAccess() -> Bool {
+        if Date().timeIntervalSince(access.checked) > accessMaxAge {
+            access = (CGPreflightScreenCaptureAccess(), Date())
         }
-        contentTask = task
+        return access.granted
+    }
+
+    private func target(for displayID: CGDirectDisplayID) async -> Target? {
+        if let target = targets[displayID],
+           target.excludesUs || Date().timeIntervalSince(targetsDate) < incompleteTargetMaxAge { return target }
+        if let targetsTask { return await targetsTask.value[displayID] }
+        let epoch = targetsEpoch
+        let task = Task { await Self.makeTargets() }
+        targetsTask = task
         let fetched = await task.value
-        contentTask = nil
-        if let fetched {
-            content = fetched
-            contentDate = Date()
+        targetsTask = nil
+        if !fetched.isEmpty, epoch == targetsEpoch {
+            targets = fetched
+            targetsDate = Date()
         }
-        return fetched
+        return fetched[displayID]
+    }
+
+    private static func makeTargets() async -> [CGDirectDisplayID: Target] {
+        guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else { return [:] }
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let me = content.applications.first { $0.processID == pid }
+        var targets: [CGDirectDisplayID: Target] = [:]
+        for display in content.displays {
+            let filter = me.map { SCContentFilter(display: display, excludingApplications: [$0], exceptingWindows: []) }
+                ?? SCContentFilter(display: display, excludingWindows: [])
+            targets[display.displayID] = Target(filter: filter, excludesUs: me != nil)
+        }
+        return targets
     }
 
     /// Captures `region` (global top-left points) of one display at `pixelsPerPoint`, excluding our app.
     /// `ownVisible` is true if our windows could not be excluded (then the caller masks the notch itself).
     private func capture(region: CGRect, displayFrame: CGRect,
                          displayID: CGDirectDisplayID) async -> (image: CGImage, ownVisible: Bool)? {
-        // Never call into ScreenCaptureKit without permission: that would raise the system prompt.
-        guard CGPreflightScreenCaptureAccess(), region.width >= 16, region.height >= 16,
-              let content = await shareableContent(),
-              let display = content.displays.first(where: { $0.displayID == displayID }) else { return nil }
-
-        let filter: SCContentFilter
-        let ownVisible: Bool
-        let pid = ProcessInfo.processInfo.processIdentifier
-        if let me = content.applications.first(where: { $0.processID == pid }) {
-            filter = SCContentFilter(display: display, excludingApplications: [me], exceptingWindows: [])
-            ownVisible = false
-        } else {
-            filter = SCContentFilter(display: display, excludingWindows: [])
-            ownVisible = true
-        }
+        guard hasAccess(), region.width >= 16, region.height >= 16,
+              let target = await target(for: displayID) else { return nil }
 
         let config = SCStreamConfiguration()
         config.sourceRect = region.offsetBy(dx: -displayFrame.minX, dy: -displayFrame.minY)
@@ -243,8 +321,8 @@ actor ScreenAnalyzer {
         config.ignoreShadowsDisplay = true
 
         do {
-            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-            return (image, ownVisible)
+            let image = try await SCScreenshotManager.captureImage(contentFilter: target.filter, configuration: config)
+            return (image, !target.excludesUs)
         } catch {
             invalidateContent()
             return nil
@@ -254,7 +332,7 @@ actor ScreenAnalyzer {
     /// Full placement analysis around the cursor. Nil when there's no Screen Recording permission or the capture
     /// failed; the caller keeps its fallback.
     func analyze(_ request: PlacementRequest, displayID: CGDirectDisplayID) async -> PlacementOutcome? {
-        guard CGPreflightScreenCaptureAccess() else { return nil }
+        guard hasAccess() else { return nil }
         let tStart = CACurrentMediaTime()
         async let caret = PlacementCaretLocator.caretRect(timeout: 0.08)
         let region = PlacementEngine.captureRegion(for: request)
@@ -287,27 +365,10 @@ actor ScreenAnalyzer {
               let shot = await capture(region: region, displayFrame: displayFrame, displayID: displayID) else { return nil }
         let tCaptured = CACurrentMediaTime()
 
-        let detected = PlacementTextDetector.detect(in: shot.image, region: region)
-        var boxes = detected ?? []
-        var map = PlacementEngine.makeBusyMap(image: shot.image, region: region)
-        if shot.ownVisible, let own = ownRect?.insetBy(dx: -6, dy: -6) {
-            boxes.removeAll { box in
-                let i = box.intersection(own)
-                return !i.isNull && i.width * i.height > 0.4 * box.width * box.height
-            }
-            map.neutralize(own)
-        }
-        map.markText(boxes, dilation: PlacementTuning.standard.textDilation)
-        map.buildIntegrals(peakThreshold: PlacementTuning.standard.peakThreshold)
-        // Parts of the rect off the display can't hide anything; judge what is on screen.
-        let onScreen = rect.intersection(displayFrame)
-        let coverage = PlacementEngine.coverage(of: onScreen.isNull ? rect : onScreen, map: map, textBoxes: boxes)
-        let tDone = CACurrentMediaTime()
-
-        let check = UnderNotchCheck(rect: rect, region: region, coverage: coverage, textBoxes: boxes,
-                                    textDetected: detected != nil,
-                                    captureMs: (tCaptured - tStart) * 1000, analysisMs: (tDone - tCaptured) * 1000)
-        if let dir = Self.debugDirectory {
+        var check = inspector.check(image: shot.image, rect: rect, region: region, displayFrame: displayFrame,
+                                    ownRect: shot.ownVisible ? ownRect : nil)
+        check.captureMs = (tCaptured - tStart) * 1000
+        if let dir = Self.debugDirectory, let map = inspector.map {
             watchCounter += 1
             let url = URL(fileURLWithPath: dir).appendingPathComponent(String(format: "watch-%03d.png", watchCounter))
             PlacementDebug.writeWatch(image: shot.image, check: check, map: map, to: url)

@@ -45,6 +45,7 @@ final class AudioRecorder {
 
     private(set) var isRecording = false
     private(set) var activeDeviceName: String?
+    var isPrepared: Bool { prepared != nil }
     /// Diagnostics: the device's native input format for the current recording.
     private(set) var activeFormatDescription: String?
 
@@ -57,7 +58,11 @@ final class AudioRecorder {
 
     private var capture: CoreAudioInputCapture?
     private var sink: CaptureSink?
+    private var prepared: PreparedCapture?
+    private let prepareQueue = DispatchQueue(label: "64Voice.capture.prepare", qos: .userInteractive)
+    /// Tells events of the running capture (`captureGeneration`, 0 when stopped) from older ones.
     private var captureGeneration = 0
+    private var lastGeneration = 0
     private var deviceListObserver: AnyCancellable?
     private var activeDevice: AudioInputDevice?
     private var isCapturing = false
@@ -70,6 +75,24 @@ final class AudioRecorder {
     init() {}
 
     // MARK: - Public API
+
+    /// Registers with the device ahead of `start`, off the main thread. Nothing is opened: no IO runs and
+    /// the mic indicator stays off. CoreAudio needs 10-17 ms for this, which `start` then doesn't.
+    /// Follow with `start` or `discardPrepared`.
+    func prepare(preferredUID: String?) {
+        guard !isRecording, prepared == nil, PermissionsManager.shared.microphone == .granted,
+              let device = AudioDeviceManager.shared.resolvedInput(preferredUID: preferredUID)
+        else { return }
+        let generation = nextGeneration()
+        prepared = PreparedCapture(
+            deviceID: device.id, generation: generation, sink: CaptureSink(store: store, meter: meter),
+            queue: prepareQueue, onEvent: Self.makeEventHandler(self, generation: generation))
+    }
+
+    func discardPrepared() {
+        prepared?.discard()
+        prepared = nil
+    }
 
     /// Starts recording. Throws `AudioRecorderError` if mic access is missing or the device
     /// can't start. Does nothing if a recording is already in progress.
@@ -131,8 +154,8 @@ final class AudioRecorder {
     // MARK: - Capture
 
     private func startCapture(on device: AudioInputDevice) throws {
-        captureGeneration += 1
-        let generation = captureGeneration
+        if startPrepared(on: device) { return }
+        let generation = nextGeneration()
         let sink = CaptureSink(store: store, meter: meter)
         let capture: CoreAudioInputCapture
         do {
@@ -143,15 +166,42 @@ final class AudioRecorder {
             sink.close()
             throw AudioRecorderError.engineStartFailed(device: device.name, reason: error.message)
         }
+        adopt(capture, sink: sink, generation: generation)
+    }
+
+    /// Any problem with the prepared capture just means building a fresh one, which reports real errors.
+    private func startPrepared(on device: AudioInputDevice) -> Bool {
+        guard let prepared else { return false }
+        guard prepared.deviceID == device.id, let capture = prepared.take() else {
+            discardPrepared()
+            return false
+        }
+        self.prepared = nil
+        guard (try? capture.start()) != nil else {
+            capture.stop()
+            prepared.sink.close()
+            return false
+        }
+        adopt(capture, sink: prepared.sink, generation: prepared.generation)
+        return true
+    }
+
+    private func adopt(_ capture: CoreAudioInputCapture, sink: CaptureSink, generation: Int) {
         self.capture = capture
         self.sink = sink
+        captureGeneration = generation
         activeFormatDescription = capture.formatDescription
         captureStartUptime = ProcessInfo.processInfo.systemUptime
     }
 
+    private func nextGeneration() -> Int {
+        lastGeneration += 1
+        return lastGeneration
+    }
+
     /// Stops the device and flushes everything captured into the store. Keeps the samples.
     private func teardownCapture() {
-        captureGeneration += 1  // Ignore events still queued from this capture.
+        captureGeneration = 0  // Ignore events still queued from this capture.
         capture?.stop()
         sink?.close()
         capture = nil
@@ -170,6 +220,10 @@ final class AudioRecorder {
     }
 
     private func handle(_ event: CoreAudioInputCapture.Event, generation: Int) {
+        if generation == prepared?.generation {
+            discardPrepared()  // The device changed before we started: `start` reads it afresh.
+            return
+        }
         guard generation == captureGeneration, isCapturing, let device = activeDevice else { return }
         switch event {
         case .deviceDied:
@@ -265,6 +319,8 @@ final class AudioRecorder {
     // MARK: - Helpers
 
     private static func checkMicrophoneAccess() throws {
+        // Asking tccd takes ~8 ms; `PermissionsManager` is refreshed in the background on every press.
+        if PermissionsManager.shared.microphone == .granted { return }
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized:
             return
@@ -283,6 +339,45 @@ final class AudioRecorder {
     ) -> @Sendable (CoreAudioInputCapture.Event) -> Void {
         { [weak recorder] event in
             MainActor.assumeIsolated { recorder?.handle(event, generation: generation) }
+        }
+    }
+}
+
+/// A capture being built on a background queue while the hotkey's grace period runs.
+private final class PreparedCapture: @unchecked Sendable {
+    let deviceID: AudioDeviceID
+    let generation: Int
+    let sink: CaptureSink
+    private let queue: DispatchQueue
+    /// Confined to `queue`. Nil if the device couldn't be prepared.
+    private var capture: CoreAudioInputCapture?
+
+    init(
+        deviceID: AudioDeviceID, generation: Int, sink: CaptureSink, queue: DispatchQueue,
+        onEvent: @escaping @Sendable (CoreAudioInputCapture.Event) -> Void
+    ) {
+        self.deviceID = deviceID
+        self.generation = generation
+        self.sink = sink
+        self.queue = queue
+        queue.async { [self] in
+            capture = try? CoreAudioInputCapture(deviceID: deviceID, sink: sink, onEvent: onEvent)
+        }
+    }
+
+    /// Hands the capture over, waiting for it if it is still being built.
+    func take() -> CoreAudioInputCapture? {
+        queue.sync {
+            defer { capture = nil }
+            return capture
+        }
+    }
+
+    func discard() {
+        queue.async { [self] in
+            capture?.stop()
+            capture = nil
+            sink.close()
         }
     }
 }

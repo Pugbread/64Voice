@@ -8,6 +8,9 @@ A small rewrite of the ideas in [FluidVoice](https://github.com/altic-dev/FluidV
 same Parakeet speech models via [FluidAudio](https://github.com/FluidInference/FluidAudio), none of
 the rest.
 
+There is also a [version for Windows 10 and 11](windows/README.md), on Intel, AMD and ARM. It is
+finished but hasn't been tested on a real Windows computer yet.
+
 ## Build and run
 
 ```bash
@@ -69,6 +72,23 @@ running, 64Voice Mic is silent. The driver is [BlackHole](https://github.com/Exi
 Models live in `~/Library/Application Support/FluidAudio/Models`. The first load after install
 compiles for the Neural Engine (~20 s, once); after that it loads in well under a second.
 
+## Dictionary
+
+Add names and terms that dictation gets wrong in Settings → Dictionary, or with **Add Word to
+Dictionary…** in the menu bar. 64Voice then spells them your way ("roblox" → "Roblox") and picks
+them up when they're misheard. If one keeps coming out the same wrong way, open the word and put
+that under **Sounds like** ("row blocks").
+
+The words live in `~/Library/Application Support/64Voice/dictionary.json`. You can edit the file
+by hand; changes apply to the next dictation. Only `text` is required:
+
+```json
+{ "version": 1, "entries": [ { "text": "Roblox", "aliases": ["row blocks"], "enabled": true } ] }
+```
+
+With words in the dictionary, 64Voice downloads and loads a second, small speech model (98 MB)
+that checks them against the audio. Until it's ready, words are only matched by spelling.
+
 ## Smart placement
 
 When you start dictating, 64Voice grabs a low-res capture of the area around the cursor (never
@@ -81,10 +101,15 @@ falls back to below-right of the cursor, flipped near screen edges.
 
 ```bash
 swift build
-.build/debug/SixtyFourVoice --transcribe clip.wav     # print a transcript and exit
+.build/debug/SixtyFourVoice --transcribe a.wav b.wav --dictionary words.json   # name, ms, transcript
+.build/debug/SixtyFourVoice --benchmark speech.wav --dictionary words.json     # release-to-text times
+.build/debug/SixtyFourVoice --render-dictionary page.png --dictionary words.json
 .build/debug/SixtyFourVoice --demo-overlay            # play every notch state at the cursor
 SFV_PLACEMENT_DEBUG=/tmp/placement .build/debug/SixtyFourVoice   # dump placement heatmaps
 ```
+
+`SFV_DICTIONARY=words.json` runs the app itself with another dictionary. Without `--dictionary` these run with an empty dictionary; they never touch yours. Run the tests
+with `Tests/run.sh`, or with `swift test` if Xcode is selected (`xcode-select -p`).
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the module layout.
 

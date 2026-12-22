@@ -20,5 +20,12 @@ let package = Package(
                 .swiftLanguageMode(.v5),
             ]
         ),
+        .testTarget(
+            name: "SixtyFourVoiceTests",
+            dependencies: ["SixtyFourVoice"],
+            swiftSettings: [
+                .swiftLanguageMode(.v5),
+            ]
+        ),
     ]
 )

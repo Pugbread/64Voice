@@ -26,6 +26,7 @@ final class PermissionsManager: ObservableObject {
     private var activationObserver: NSObjectProtocol?
     private var liveRefreshTimer: Timer?
     private var liveRefreshClients = 0
+    private var backgroundRefresh: Task<Void, Never>?
 
     private init() {
         microphone = Self.readMicrophone()
@@ -41,9 +42,23 @@ final class PermissionsManager: ObservableObject {
     }
 
     func refresh() {
-        let microphone = Self.readMicrophone()
+        publish(microphone: Self.readMicrophone(), screenRecording: CGPreflightScreenCaptureAccess())
+    }
+
+    /// `refresh` without blocking: the microphone and screen lookups are ~8 ms round trips to tccd each.
+    func refreshInBackground() {
+        guard backgroundRefresh == nil else { return }
+        backgroundRefresh = Task { [weak self] in
+            let (microphone, screenRecording) = await Task.detached(priority: .userInitiated) {
+                (Self.readMicrophone(), CGPreflightScreenCaptureAccess())
+            }.value
+            self?.backgroundRefresh = nil
+            self?.publish(microphone: microphone, screenRecording: screenRecording)
+        }
+    }
+
+    private func publish(microphone: PermissionStatus, screenRecording: Bool) {
         let accessibility = AXIsProcessTrusted()
-        let screenRecording = CGPreflightScreenCaptureAccess()
         // Only publish real changes so the 1.5 s refresh doesn't re-render observers.
         if microphone != self.microphone { self.microphone = microphone }
         if accessibility != self.accessibility { self.accessibility = accessibility }
@@ -111,7 +126,7 @@ final class PermissionsManager: ObservableObject {
         guard liveRefreshTimer == nil else { return }
         refresh()
         let timer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refresh() }
+            MainActor.assumeIsolated { self?.refreshInBackground() }
         }
         RunLoop.main.add(timer, forMode: .common)
         liveRefreshTimer = timer
@@ -124,7 +139,7 @@ final class PermissionsManager: ObservableObject {
         liveRefreshTimer = nil
     }
 
-    private static func readMicrophone() -> PermissionStatus {
+    private nonisolated static func readMicrophone() -> PermissionStatus {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized: .granted
         case .notDetermined: .notDetermined

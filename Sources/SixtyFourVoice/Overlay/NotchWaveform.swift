@@ -108,6 +108,8 @@ final class OverlayWeakRef<T: AnyObject> {
 /// Nine rounded bars as CALayers. Geometry is pushed by `NotchWaveformState.render`.
 final class NotchWaveformLayerView: NSView {
     private var bars: [CALayer] = []
+    private var appliedFrames = [CGRect](repeating: .null, count: NotchWaveformState.barCount)
+    private var appliedAlphas = [Float](repeating: -1, count: NotchWaveformState.barCount)
     weak var state: NotchWaveformState?
 
     override init(frame frameRect: NSRect) {
@@ -141,10 +143,18 @@ final class NotchWaveformLayerView: NSView {
         let oy = (bounds.height - NotchWaveformState.size.height) / 2
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        // While listening only the heights change.
         for (i, bar) in bars.enumerated() {
-            bar.frame = frames[i].offsetBy(dx: ox, dy: oy)
-            bar.cornerRadius = min(frames[i].width, frames[i].height) / 2
-            bar.opacity = alphas[i]
+            let frame = frames[i].offsetBy(dx: ox, dy: oy)
+            let applied = appliedFrames[i]
+            if frame.size != applied.size {
+                bar.bounds = CGRect(origin: .zero, size: frame.size)
+                bar.cornerRadius = min(frame.width, frame.height) / 2
+            }
+            if frame.midX != applied.midX || frame.midY != applied.midY { bar.position = CGPoint(x: frame.midX, y: frame.midY) }
+            if alphas[i] != appliedAlphas[i] { bar.opacity = alphas[i] }
+            appliedFrames[i] = frame
+            appliedAlphas[i] = alphas[i]
         }
         CATransaction.commit()
     }
@@ -247,10 +257,10 @@ struct NotchRecordingDot: NSViewRepresentable {
     }
 }
 
-/// Hosts the SwiftUI notch and applies the presence transform (scale, opacity, blur, shake) as layer properties,
-/// so entrance/exit motion never re-renders SwiftUI content.
+/// Hosts the SwiftUI notch and applies its place on the canvas and the presence transform (scale, opacity, blur,
+/// shake) as layer properties, so motion never re-renders SwiftUI content.
 final class NotchPresenceView: NSView {
-    private var applied: (scale: CGFloat, opacity: Float, blur: CGFloat, dx: CGFloat) = (-1, -1, -1, 0)
+    private var applied: (origin: CGPoint, scale: CGFloat, opacity: Float, blur: CGFloat, dx: CGFloat) = (.zero, -1, -1, -1, 0)
     private let blurFilterName = "presenceBlur"
 
     init(content: NSView, size: CGSize) {
@@ -270,19 +280,20 @@ final class NotchPresenceView: NSView {
     override var wantsUpdateLayer: Bool { true }
     override func updateLayer() {}
 
-    func apply(scale: CGFloat, opacity: Float, blur: CGFloat, offsetX: CGFloat) {
+    /// `origin`: where the view's bottom-left corner goes on the canvas (the view itself stays at the canvas origin).
+    func apply(origin: CGPoint, scale: CGFloat, opacity: Float, blur: CGFloat, offsetX: CGFloat) {
         guard let layer else { return }
         let scale = max(scale, 0.01)
         let blur = blur < 0.05 ? 0 : (blur * 10).rounded() / 10
-        guard abs(scale - applied.scale) > 0.0005 || opacity != applied.opacity || blur != applied.blur
-                || abs(offsetX - applied.dx) > 0.01 else { return }
+        let moved = origin != applied.origin || abs(scale - applied.scale) > 0.0005 || abs(offsetX - applied.dx) > 0.01
+        guard moved || opacity != applied.opacity || blur != applied.blur else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if abs(scale - applied.scale) > 0.0005 || abs(offsetX - applied.dx) > 0.01 {
+        if moved {
             // Scale about the center of the view, whatever anchor point AppKit chose for the layer.
             let anchor = CGPoint(x: layer.anchorPoint.x * bounds.width, y: layer.anchorPoint.y * bounds.height)
             let c = CGPoint(x: bounds.midX - anchor.x, y: bounds.midY - anchor.y)
-            var t = CATransform3DMakeTranslation(c.x + offsetX, c.y, 0)
+            var t = CATransform3DMakeTranslation(origin.x + c.x + offsetX, origin.y + c.y, 0)
             t = CATransform3DScale(t, scale, scale, 1)
             t = CATransform3DTranslate(t, -c.x, -c.y, 0)
             layer.transform = t
@@ -300,6 +311,6 @@ final class NotchPresenceView: NSView {
             }
         }
         CATransaction.commit()
-        applied = (scale, opacity, blur, offsetX)
+        applied = (origin, scale, opacity, blur, offsetX)
     }
 }

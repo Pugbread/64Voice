@@ -92,7 +92,7 @@ final class TextInserter {
     private func waitForModifiersReleased() async {
         let deadline = ProcessInfo.processInfo.systemUptime + modifierReleaseTimeout
         while Self.physicalModifiersHeld(), ProcessInfo.processInfo.systemUptime < deadline {
-            try? await Task.sleep(for: .milliseconds(10))
+            try? await Task.sleep(for: .milliseconds(2))
         }
     }
 

@@ -26,6 +26,8 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
 
 cp "$BIN_DIR/SixtyFourVoice" "$APP/Contents/MacOS/$APP_NAME"
+# Local symbols are a quarter of the binary. To symbolicate a crash, use the copy in .build (same UUID).
+[ "$CONFIG" = "release" ] && strip -x "$APP/Contents/MacOS/$APP_NAME"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 [ -f Resources/AppIcon.icns ] && cp Resources/AppIcon.icns "$APP/Contents/Resources/"
 

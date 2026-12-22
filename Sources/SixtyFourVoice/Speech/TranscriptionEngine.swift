@@ -17,10 +17,9 @@ enum TranscriptionError: LocalizedError {
 /// Models live in FluidAudio's default cache (~/Library/Application Support/FluidAudio/Models),
 /// the same place FluidVoice uses, so existing downloads are reused as-is.
 ///
-/// `transcribe` calls run one at a time, in call order, each with a fresh decoder state, so a
-/// live preview can never bleed into the final result. A call still waiting for its turn throws
-/// `CancellationError` if its Task is cancelled: cancel the preview Task before the final
-/// transcription and the final one runs right after the preview that's already in flight.
+/// Calls run one at a time, in call order, each with a fresh decoder state, so a live preview can
+/// never bleed into the final result. Cancel the preview's Task before the final transcription:
+/// one that's waiting leaves the queue, and one in flight stops within ~20 ms.
 @MainActor
 final class TranscriptionEngine: ObservableObject {
     static let shared = TranscriptionEngine()
@@ -38,6 +37,10 @@ final class TranscriptionEngine: ObservableObject {
     /// the previous one keeps working.
     @Published private(set) var loadedModel: SpeechModelChoice?
 
+    /// Checks dictionary words against the audio; loaded while the dictionary has any.
+    let boosterModel = BoosterModel()
+    private var vocabulary = Vocabulary()
+
     /// Clips shorter than this return "" (nothing useful to recognize).
     private static let minimumSamples = Int(0.25 * 16_000)
     /// Shorter clips are padded with silence up to this length; Parakeet rejects < 0.3 s.
@@ -49,16 +52,23 @@ final class TranscriptionEngine: ObservableObject {
     private var activeLoadID: UUID?
     private var downloadFraction: Double = 0
     private let gate = SerialGate()
-    private var settingsObserver: AnyCancellable?
+    private var observers: Set<AnyCancellable> = []
 
     private init() {
-        settingsObserver = AppSettings.shared.$speechModel
+        AppSettings.shared.$speechModel
             .dropFirst()
             .removeDuplicates()
             .sink { [weak self] _ in
                 // $speechModel fires before the new value is stored; the Task runs after.
                 Task { @MainActor in await self?.prepare() }
             }
+            .store(in: &observers)
+        DictionaryStore.shared.$entries
+            .sink { [weak self] entries in
+                self?.vocabulary = Vocabulary(entries)
+                self?.updateBooster()
+            }
+            .store(in: &observers)
     }
 
     // MARK: - Loading
@@ -142,8 +152,18 @@ final class TranscriptionEngine: ObservableObject {
             manager = asr
             loadedModel = target
             state = .ready
+            updateBooster()
         } catch {
             state = .failed(error.localizedDescription)
+        }
+    }
+
+    /// The speech model goes first: dictation works without the booster.
+    private func updateBooster() {
+        if vocabulary.finder.isEmpty {
+            boosterModel.setNeeded(false)
+        } else if loadedModel != nil {
+            boosterModel.setNeeded(true)
         }
     }
 
@@ -201,28 +221,57 @@ final class TranscriptionEngine: ObservableObject {
 
     // MARK: - Transcription
 
-    /// Transcribes 16 kHz mono Float32 audio. Returns trimmed text, or "" for clips under 0.25 s.
-    /// Throws `TranscriptionError.notReady` if no model is loaded.
+    /// Transcribes a finished recording (16 kHz mono Float32) and corrects dictionary words.
+    /// Returns "" for clips under 0.25 s. Waits for a model if none is loaded yet; throws
+    /// `TranscriptionError.notReady` if that fails.
     func transcribe(_ samples: [Float]) async throws -> String {
         guard samples.count >= Self.minimumSamples else { return "" }
-        guard manager != nil else { throw TranscriptionError.notReady(statusDescription) }
+        let result = try await recognize(samples)
+        let vocabulary = vocabulary
 
-        try await gate.acquire()
-        defer { gate.release() }
-        try Task.checkCancellation()
-        guard let asr = manager else { throw TranscriptionError.notReady(statusDescription) }
-
-        var input = samples
-        if input.count < Self.paddedMinimumSamples {
-            input.append(contentsOf: repeatElement(0, count: Self.paddedMinimumSamples - input.count))
+        if let booster = boosterModel.booster, let transcript = TimedTranscript(result) {
+            do {
+                let text = try await booster.boost(transcript, samples: samples, vocabulary: vocabulary)
+                return vocabulary.replacer.apply(to: text)
+            } catch {
+                NSLog("64Voice: couldn't check dictionary words (%@)", "\(error)")
+            }
         }
-        return try await Self.run(asr, input)
+        boosterModel.retry()  // Only does something if loading it failed.
+        return vocabulary.replacer.apply(to: result.text)
     }
 
-    private nonisolated static func run(_ asr: AsrManager, _ samples: [Float]) async throws -> String {
+    /// A quicker pass for the live preview: dictionary words are only matched by spelling.
+    /// Throws `TranscriptionError.notReady` if no model is loaded.
+    func preview(_ samples: [Float]) async throws -> String {
+        guard samples.count >= Self.minimumSamples else { return "" }
+        guard manager != nil else { throw TranscriptionError.notReady(statusDescription) }
+        return try await vocabulary.replacer.apply(to: recognize(samples).text)
+    }
+
+    private func recognize(_ samples: [Float]) async throws -> ASRResult {
+        while true {
+            if manager == nil {
+                await prepare()
+                guard manager != nil else { throw TranscriptionError.notReady(statusDescription) }
+            }
+            try await gate.acquire()
+            defer { gate.release() }
+            try Task.checkCancellation()
+            // A newly selected model may be taking over; it's back in a moment.
+            guard let asr = manager else { continue }
+
+            var input = samples
+            if input.count < Self.paddedMinimumSamples {
+                input.append(contentsOf: repeatElement(0, count: Self.paddedMinimumSamples - input.count))
+            }
+            return try await Self.run(asr, input)
+        }
+    }
+
+    private nonisolated static func run(_ asr: AsrManager, _ samples: [Float]) async throws -> ASRResult {
         var decoderState = try TdtDecoderState(decoderLayers: await asr.decoderLayerCount)
-        let result = try await asr.transcribe(samples, decoderState: &decoderState)
-        return result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return try await asr.transcribe(samples, decoderState: &decoderState)
     }
 
     private var statusDescription: String {

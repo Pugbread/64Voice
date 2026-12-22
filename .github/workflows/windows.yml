@@ -1,0 +1,104 @@
+name: Windows
+
+on:
+  push:
+    branches: [main]
+    paths: ["windows/**", ".github/workflows/windows.yml"]
+  pull_request:
+    paths: ["windows/**", ".github/workflows/windows.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    # Git Bash waits for programs without a console; PowerShell doesn't.
+    shell: bash
+    working-directory: windows
+
+env:
+  RUSTUP_TOOLCHAIN: 1.95.0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, runner: windows-2025, target: x86_64-pc-windows-msvc }
+          - { arch: arm64, runner: windows-11-arm, target: aarch64-pc-windows-msvc }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --target ${{ matrix.target }}
+
+      - name: Lint
+        run: cargo clippy --locked --workspace --all-targets --target ${{ matrix.target }} -- -D warnings
+
+      - name: Test
+        run: cargo test --locked --workspace --target ${{ matrix.target }}
+
+      - name: Build and pack
+        run: scripts/package.sh ${{ matrix.arch }}
+
+      # Installs the keyboard hook, shows the notch and the settings window, lists the microphones, uses the
+      # clipboard, pastes into a text field and loads ONNX Runtime. "skipped" means the runner lacks something.
+      - name: Self-test
+        run: |
+          mkdir -p pictures
+          dist/64Voice-*-windows-${{ matrix.arch }}/64Voice.exe --self-test pictures | tee pictures/self-test.txt
+
+      - name: Keep the speech model between runs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/AppData/Local/64Voice/models
+          key: parakeet-${{ hashFiles('windows/core/src/models/mod.rs') }}
+
+      - name: Download the speech model
+        run: dist/64Voice-*-windows-${{ matrix.arch }}/64Voice.exe --download-model
+
+      # The runner needs a Windows voice for this. Without one, only the transcription is left out.
+      - name: Make a recording
+        id: recording
+        continue-on-error: true
+        shell: powershell
+        run: |
+          Add-Type -AssemblyName System.Speech
+          $voice = New-Object System.Speech.Synthesis.SpeechSynthesizer
+          $format = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, 'Sixteen', 'Mono')
+          $voice.SetOutputToWaveFile("$PWD\speech.wav", $format)
+          $voice.Speak('The quick brown fox jumps over the lazy dog. Please send me the report before Friday.')
+          $voice.Dispose()
+
+      - name: Transcribe it
+        if: steps.recording.outcome == 'success'
+        run: |
+          dist/64Voice-*-windows-${{ matrix.arch }}/64Voice.exe --transcribe speech.wav | tee pictures/transcript.txt
+          grep -qi "quick brown fox jumps over the lazy dog" pictures/transcript.txt
+
+      - name: Upload the program
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: 64Voice-windows-${{ matrix.arch }}
+          path: windows/dist/*.zip
+          if-no-files-found: error
+
+      - name: Upload pictures and test results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: self-test-${{ matrix.arch }}
+          path: windows/pictures
+          if-no-files-found: warn
